@@ -71,7 +71,7 @@ enum UsageClient {
             "clientInfo": [
                 "name": "codex_usage_menu",
                 "title": "Codex Usage",
-                "version": "1.0.0",
+                "version": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.1.1",
             ],
         ])
         try rpc.send(["method": "initialized"])

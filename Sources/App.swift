@@ -11,7 +11,8 @@ final class UsageModel: ObservableObject {
     @Published private(set) var loginStatus = SMAppService.mainApp.status
     @Published private(set) var loginError: String?
 
-    private var nextRefresh = Date.distantPast
+    private static let refreshInterval: TimeInterval = 60
+    private var refreshTimer: Timer?
 
     var launchesAtLogin: Bool {
         loginStatus == .enabled || loginStatus == .requiresApproval
@@ -38,15 +39,15 @@ final class UsageModel: ObservableObject {
         updateLoginStatus()
     }
 
-    func refreshIfDue() {
-        if Date() >= nextRefresh { refresh() }
-    }
-
     func refresh() {
         guard !isRefreshing else { return }
+        refreshTimer?.invalidate()
+        refreshTimer = nil
+        let requestedAt = Date()
         isRefreshing = true
 
         Task {
+            defer { isRefreshing = false }
             do {
                 let result = try await Task.detached(priority: .utility) {
                     try UsageClient.fetch()
@@ -54,20 +55,25 @@ final class UsageModel: ObservableObject {
                 snapshot = result
                 readError = nil
 
-                nextRefresh = result.fetchedAt.addingTimeInterval(300)
+                var nextRefresh = requestedAt.addingTimeInterval(Self.refreshInterval)
                 if let nextReset = result.windows.compactMap(\.resetDate)
                     .filter({ $0 > result.fetchedAt }).min() {
                     nextRefresh = min(nextRefresh, nextReset.addingTimeInterval(5))
                 }
-                if result.windows.contains(where: { !$0.isCurrent(at: result.fetchedAt) }) {
-                    nextRefresh = min(nextRefresh, result.fetchedAt.addingTimeInterval(60))
-                }
+                scheduleRefresh(at: nextRefresh)
             } catch {
                 readError = error.localizedDescription
-                nextRefresh = Date().addingTimeInterval(60)
+                scheduleRefresh(at: Date().addingTimeInterval(Self.refreshInterval))
             }
-            isRefreshing = false
         }
+    }
+
+    private func scheduleRefresh(at date: Date) {
+        let timer = Timer(fire: date, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated { self?.refresh() }
+        }
+        refreshTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
     }
 }
 
@@ -114,6 +120,7 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil
         )
+        model.refresh()
         tick()
         if CommandLine.arguments.contains("--show-dashboard") {
             DispatchQueue.main.async { self.showDashboard() }
@@ -156,7 +163,6 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func tick() {
-        model.refreshIfDue()
         if popover.isShown { model.updateLoginStatus() }
         updateStatusItem()
     }
@@ -189,7 +195,6 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPopover(relativeTo button: NSStatusBarButton) {
         model.updateLoginStatus()
-        model.refreshIfDue()
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
     }
 
