@@ -63,9 +63,11 @@ struct UsageBreakdown {
     private static let unknownModel = "未记录模型"
 
     var tokens = TokenTotals()
+    var periodTotal = 0
     var sessions = Set<String>()
     var projects: [UsageGroup] = []
     var models: [UsageGroup] = []
+    var sessionsByUsage: [UsageGroup] = []
     var trend: [UsageDay] = []
     var monthly = false
 
@@ -73,17 +75,28 @@ struct UsageBreakdown {
         item.model ?? unknownModel
     }
 
+    static func sessionLabel(_ id: String, names: [String: String]) -> String {
+        names[id] ?? "会话 \(id.prefix(8))"
+    }
+
     init(entries: [LocalUsageEntry], period: UsagePeriod, project: String?,
-         model: String?, now: Date = .now, calendar: Calendar = .autoupdatingCurrent) {
+         model: String?, session: String? = nil, sessionNames: [String: String] = [:],
+         now: Date = .now, calendar: Calendar = .autoupdatingCurrent) {
         let today = calendar.startOfDay(for: now)
         let firstDate = period.days.flatMap { calendar.date(byAdding: .day, value: 1 - $0, to: today) }
-        let window = entries.filter { item in
-            (firstDate.map { item.date >= $0 } ?? true)
-                && (project.map { item.project.id == $0 } ?? true)
+        let nextDay = calendar.date(byAdding: .day, value: 1, to: today) ?? now
+        let datedEntries = entries.filter { item in
+            firstDate.map { item.date >= $0 && item.date < nextDay } ?? true
+        }
+        periodTotal = datedEntries.reduce(0) { $0 + $1.tokens.total }
+        let window = datedEntries.filter { item in
+            (project.map { item.project.id == $0 } ?? true)
                 && (model.map { Self.modelLabel(item) == $0 } ?? true)
+                && (session.map { item.session == $0 } ?? true)
         }
         var projects: [String: UsageGroup] = [:]
         var models: [String: UsageGroup] = [:]
+        var sessionGroups: [String: UsageGroup] = [:]
         var trend: [Date: TokenTotals] = [:]
         let oldest = window.map(\.date).min() ?? today
         monthly = firstDate == nil && (calendar.dateComponents([.day], from: oldest, to: now).day ?? 0) > 90
@@ -97,6 +110,10 @@ struct UsageBreakdown {
                 .append(item)
             let model = Self.modelLabel(item)
             models[model, default: UsageGroup(id: model, label: model, detail: nil)].append(item)
+            let session = item.session
+            sessionGroups[session, default: UsageGroup(id: session,
+                label: Self.sessionLabel(session, names: sessionNames),
+                detail: sessionNames[session].map { _ in String(session.prefix(8)) })].append(item)
             let sampleDate = calendar.dateInterval(of: unit, for: item.date)?.start ?? calendar.startOfDay(for: item.date)
             trend[sampleDate, default: TokenTotals()].add(item.tokens)
         }
@@ -112,7 +129,12 @@ struct UsageBreakdown {
 
         self.projects = projects.values.sorted(by: Self.sortGroups)
         self.models = models.values.sorted(by: Self.sortGroups)
+        sessionsByUsage = sessionGroups.values.sorted(by: Self.sortGroups)
         self.trend = trend.sorted { $0.key < $1.key }.map { UsageDay(date: $0.key, tokens: $0.value) }
+    }
+
+    func shareOfPeriod(_ amount: Int) -> Double {
+        periodTotal == 0 ? 0 : Double(amount) / Double(periodTotal)
     }
 
     private static func sortGroups(_ left: UsageGroup, _ right: UsageGroup) -> Bool {
@@ -127,11 +149,12 @@ struct UsageDashboard: View {
     @State private var period: UsagePeriod = .week
     @State private var project: String?
     @State private var selectedModel: String?
+    @State private var selectedSession: String?
     @State private var dimension: Dimension = .project
     @State private var selectedDay: Date?
 
     private enum Dimension: String, CaseIterable {
-        case project = "项目", model = "模型"
+        case project = "项目", model = "模型", session = "会话"
     }
 
     var body: some View {
@@ -144,6 +167,21 @@ struct UsageDashboard: View {
                                            description: Text("发起一次 Codex 会话后，可在这里刷新统计。"))
                 } else {
                     filters(report.entries)
+                    if let selectedSession {
+                        HStack {
+                            Button {
+                                self.selectedSession = nil
+                            } label: {
+                                Label(UsageBreakdown.sessionLabel(selectedSession, names: report.sessionNames),
+                                      systemImage: "xmark.circle.fill")
+                                    .lineLimit(1)
+                            }
+                            .help("清除会话筛选")
+                            Spacer()
+                        }
+                        .padding(.horizontal, 26)
+                        .padding(.bottom, 10)
+                    }
                     Divider()
                     reportContent(report)
                 }
@@ -241,7 +279,8 @@ struct UsageDashboard: View {
     }
 
     private func reportContent(_ report: LocalUsageReport) -> some View {
-        let data = UsageBreakdown(entries: report.entries, period: period, project: project, model: selectedModel)
+        let data = UsageBreakdown(entries: report.entries, period: period, project: project, model: selectedModel,
+                                  session: selectedSession, sessionNames: report.sessionNames)
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 if let error = model.error {
@@ -399,8 +438,13 @@ struct UsageDashboard: View {
     }
 
     private func breakdown(_ data: UsageBreakdown) -> some View {
-        let rows = dimension == .project ? data.projects : data.models
-        return VStack(alignment: .leading, spacing: 0) {
+        let rows: [UsageGroup]
+        switch dimension {
+        case .project: rows = data.projects
+        case .model: rows = data.models
+        case .session: rows = data.sessionsByUsage
+        }
+        return LazyVStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("用量分布").font(.headline)
                 Spacer()
@@ -409,15 +453,16 @@ struct UsageDashboard: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 128)
+                .frame(width: 192)
             }
             .padding(.bottom, 12)
 
             HStack {
                 Text(dimension.rawValue).frame(maxWidth: .infinity, alignment: .leading)
                 Text("Token").frame(width: 108, alignment: .trailing)
-                Text("占比").frame(width: 62, alignment: .trailing)
-                Text("会话").frame(width: 56, alignment: .trailing)
+                Text("占时段总量").frame(width: 82, alignment: .trailing)
+                    .help("以所选时间范围内的 Token 总量计算")
+                if dimension != .session { Text("会话").frame(width: 56, alignment: .trailing) }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -425,22 +470,24 @@ struct UsageDashboard: View {
 
             ForEach(rows) { group in
                 Divider()
-                breakdownRow(group, total: data.tokens.total)
+                breakdownRow(group, share: data.shareOfPeriod(group.tokens.total))
             }
         }
         .padding(14)
         .usageCard()
     }
 
-    private func breakdownRow(_ group: UsageGroup, total: Int) -> some View {
-        let share = total > 0 ? Double(group.tokens.total) / Double(total) : 0
-        let selected = dimension == .project ? project == group.id : selectedModel == group.id
+    private func breakdownRow(_ group: UsageGroup, share: Double) -> some View {
+        let filter: Binding<String?>
+        switch dimension {
+        case .project: filter = $project
+        case .model: filter = $selectedModel
+        case .session: filter = $selectedSession
+        }
+        let selected = filter.wrappedValue == group.id
         return Button {
-            if dimension == .project {
-                project = selected ? nil : group.id
-            } else {
-                selectedModel = selected ? nil : group.id
-            }
+            filter.wrappedValue = selected ? nil : group.id
+            selectedDay = nil
         } label: {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
@@ -461,8 +508,10 @@ struct UsageDashboard: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 Text(group.tokens.total.formatted()).frame(width: 108, alignment: .trailing)
-                Text(share, format: .percent.precision(.fractionLength(1))).frame(width: 62, alignment: .trailing)
-                Text(group.sessions.count.formatted()).frame(width: 56, alignment: .trailing)
+                Text(share, format: .percent.precision(.fractionLength(1))).frame(width: 82, alignment: .trailing)
+                if dimension != .session {
+                    Text(group.sessions.count.formatted()).frame(width: 56, alignment: .trailing)
+                }
             }
             .font(.callout.monospacedDigit())
             .padding(.vertical, 8)

@@ -81,7 +81,7 @@ final class UsageModel: ObservableObject {
 final class UsageAppDelegate: NSObject, NSApplicationDelegate {
     private let model = UsageModel()
     private let dashboardModel = DashboardModel()
-    private let popover = NSPopover()
+    private var usagePanel: UsagePanel?
     private var dashboardWindow: NSWindow?
     private var statusItem: NSStatusItem?
     private var timer: Timer?
@@ -91,27 +91,30 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = item
         if let button = item.button {
-            button.image = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent",
-                                   accessibilityDescription: nil)
+            let icon = NSImage(systemSymbolName: "gauge.with.dots.needle.50percent",
+                               accessibilityDescription: nil)
+            icon?.isTemplate = true
+            button.image = icon
             button.imagePosition = .imageLeading
             button.target = self
-            button.action = #selector(togglePopover)
+            button.action = #selector(toggleUsagePanel)
+            button.sendAction(on: .leftMouseDown)
         }
 
         let content = NSHostingController(rootView: UsagePopover(model: model, showDashboard: { [weak self] in
             self?.showDashboard()
         }))
-        content.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = content
-        popover.behavior = .transient
-        popover.animates = true
+        usagePanel = UsagePanel(content: content)
 
         if CommandLine.arguments.contains("--enable-login") {
             model.setLaunchAtLogin(true)
         }
 
         updates = model.objectWillChange.sink { [weak self] _ in
-            DispatchQueue.main.async { self?.updateStatusItem() }
+            DispatchQueue.main.async {
+                self?.updateStatusItem()
+                self?.usagePanel?.layoutIfVisible()
+            }
         }
         let timer = Timer(timeInterval: 15, target: self, selector: #selector(tick),
                           userInfo: nil, repeats: true)
@@ -120,12 +123,18 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(dismissUsagePanel), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(dismissUsagePanel), name: NSApplication.didChangeScreenParametersNotification, object: nil
+        )
         model.refresh()
         tick()
         if CommandLine.arguments.contains("--show-dashboard") {
             DispatchQueue.main.async { self.showDashboard() }
         } else if CommandLine.arguments.contains("--show"), let button = item.button {
-            DispatchQueue.main.async { self.showPopover(relativeTo: button) }
+            DispatchQueue.main.async { self.usagePanel?.show(from: button) }
         }
     }
 
@@ -135,7 +144,7 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func showDashboard() {
-        popover.performClose(nil)
+        usagePanel?.dismiss()
         let window: NSWindow
         if let dashboardWindow {
             window = dashboardWindow
@@ -163,7 +172,7 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func tick() {
-        if popover.isShown { model.updateLoginStatus() }
+        if usagePanel?.isVisible == true { model.updateLoginStatus() }
         updateStatusItem()
     }
 
@@ -184,23 +193,21 @@ final class UsageAppDelegate: NSObject, NSApplicationDelegate {
         button.toolTip = label
     }
 
-    @objc private func togglePopover() {
+    @objc private func toggleUsagePanel() {
         guard let button = statusItem?.button else { return }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else {
-            showPopover(relativeTo: button)
-        }
+        model.updateLoginStatus()
+        usagePanel?.toggle(from: button, event: NSApp.currentEvent)
     }
 
-    private func showPopover(relativeTo button: NSStatusBarButton) {
-        model.updateLoginStatus()
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+    @objc private func dismissUsagePanel() {
+        usagePanel?.dismiss()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        usagePanel?.dismiss()
         timer?.invalidate()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        NotificationCenter.default.removeObserver(self)
     }
 }
 

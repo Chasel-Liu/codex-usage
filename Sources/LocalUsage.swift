@@ -60,6 +60,7 @@ struct LocalUsageEntry: Sendable {
 
 struct LocalUsageReport: Sendable {
     let entries: [LocalUsageEntry]
+    let sessionNames: [String: String]
     let checkedAt: Date
     let skippedFiles: Int
 }
@@ -156,7 +157,8 @@ struct LocalUsageScanner {
             }
         }
 
-        return LocalUsageReport(entries: entries, checkedAt: .now, skippedFiles: failures)
+        return LocalUsageReport(entries: entries, sessionNames: index.sessionNames,
+                                checkedAt: .now, skippedFiles: failures)
     }
 
     private func parseDate(_ string: String?) -> Date? {
@@ -311,6 +313,7 @@ private struct ProjectIndex {
     var assigned: [String: String] = [:]
     var projects: [String: UsageProject] = [:]
     var roots: [(path: String, project: String)] = []
+    var sessionNames: [String: String] = [:]
 
     init(home: URL) {
         let manager = FileManager.default
@@ -344,6 +347,12 @@ private struct ProjectIndex {
 
         readRows(database, "SELECT id, project_id FROM threads WHERE project_id IS NOT NULL") {
             assigned[$0] = $1
+        }
+        readRows(database, "SELECT id, TRIM(title) FROM threads WHERE TRIM(title) <> ''") {
+            sessionNames[$0] = $1
+        }
+        readRows(database, "SELECT id, TRIM(name) FROM threads WHERE TRIM(name) <> ''") {
+            sessionNames[$0] = $1
         }
     }
 
